@@ -1,0 +1,114 @@
+name: Personal Aseprite build
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: 是否运行 C++ 和 CLI 测试
+        required: true
+        type: boolean
+        default: false
+      platforms:
+        description: 编译平台（windows、macos、ubuntu，用英文逗号分隔）
+        required: true
+        type: string
+        default: 'windows, macos, ubuntu'
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      runners: ${{ steps.platforms.outputs.runners }}
+    steps:
+      - id: platforms
+        shell: python
+        env:
+          PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          import json, os
+          items = os.environ["PLATFORMS"].lower().replace("，", ",").split(",")
+          selected = list(dict.fromkeys(x.strip() for x in items if x.strip()))
+          if not selected or set(selected) - {"windows", "macos", "ubuntu"}:
+              raise SystemExit("Use windows, macos, ubuntu separated by commas")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              print("runners=" + json.dumps([p + "-latest" for p in selected]), file=out)
+
+  build:
+    needs: select
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(needs.select.outputs.runners) }}
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: recursive
+        persist-credentials: false
+
+    - name: Install YAML parser
+      run: python -m pip install --disable-pip-version-check PyYAML==6.0.3
+
+    # 官方工作流没有 workflow_call。在运行器上将其步骤转换为临时组合操作。
+    - name: Read official build steps
+      shell: python
+      env:
+        OS_LABEL: ${{ matrix.os }}
+        RUN_TESTS: ${{ inputs.run_tests }}
+      run: |
+        import json, os, re, yaml
+        from pathlib import Path
+
+        source = Path(".github/workflows/build.yml")
+        job = yaml.safe_load(source.read_text(encoding="utf-8"))["jobs"]["build"]
+        steps = job["steps"]
+        if not steps[0].get("uses", "").startswith("actions/checkout@"):
+            raise SystemExit("Official checkout changed. Review build.yml.")
+        steps = steps[1:]
+        tests = {"Running C++ Tests", "Running CLI Tests"}
+        if not tests.issubset({s.get("name") for s in steps}):
+            raise SystemExit("Official test steps changed. Review build.yml.")
+        if os.environ["RUN_TESTS"].lower() != "true":
+            steps = [s for s in steps if s.get("name") not in tests]
+
+        # 组合操作没有 matrix 上下文，将当前构建参数替换为表达式字符串常量。
+        values = dict(os=os.environ["OS_LABEL"], build_type="RelWithDebInfo",
+                      ui="gui", scripting="lua")
+        for key, value in values.items():
+            if value not in job["strategy"]["matrix"][key]:
+                raise SystemExit("Official matrix changed: " + key)
+        action = {"name": "Aseprite", "description": "Official build steps",
+                  "runs": {"using": "composite", "steps": steps}}
+        raw = re.sub(r"\bmatrix\.(\w+)", lambda m: repr(values[m[1]]), json.dumps(action))
+        target = Path(".personal-build")
+        target.mkdir()
+        (target / "action.yml").write_text(
+            yaml.safe_dump(json.loads(raw), sort_keys=False, width=100000), encoding="utf-8")
+
+    - name: Build with upstream steps
+      uses: ./.personal-build
+
+    - name: Prepare portable files
+      shell: bash
+      working-directory: build/bin
+      run: |
+        mkdir ../../portable
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          shopt -s nullglob
+          cp -R aseprite.exe data *.dll ../../portable/
+          echo '# Portable mode' > ../../portable/aseprite.ini
+        elif [[ "$RUNNER_OS" == macOS ]]; then
+          tar -czf ../../portable/Aseprite.app.tar.gz Aseprite.app
+        else
+          echo '# Portable mode' > aseprite.ini
+          tar -czf ../../portable/Aseprite.tar.gz aseprite data aseprite.ini
+        fi
+    - uses: actions/upload-artifact@v7
+      with:
+        name: Aseprite-${{ matrix.os }}-gui-lua-RelWithDebInfo
+        path: portable/
+        if-no-files-found: error
