@@ -3,6 +3,16 @@ name: Personal Aseprite build
 on:
   workflow_dispatch:
     inputs:
+      version:
+        description: 版本（latest 最新稳定版 / dev 开发版 / tag 指定正式版）
+        type: choice
+        options: [latest, dev, tag]
+        default: latest
+        required: true
+      release_tag:
+        description: 仅选 tag 时填写，例如 v1.3.18.7 或 1.3.18.7
+        type: string
+        required: false
       run_tests:
         description: 是否运行 C++ 和 CLI 测试
         required: true
@@ -22,7 +32,40 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       runners: ${{ steps.platforms.outputs.runners }}
+      tag: ${{ steps.release.outputs.tag }}
+      ref: ${{ steps.release.outputs.ref }}
     steps:
+      - id: release
+        name: Resolve official source version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODE: ${{ inputs.version }}
+          REQUESTED: ${{ inputs.release_tag }}
+        run: |
+          api=repos/aseprite/aseprite
+          pattern='^v[0-9]+(\.[0-9]+)+$'
+          case "$MODE" in
+            dev)
+              sha=$(gh api "$api/commits/main" --jq .sha)
+              [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
+              echo "ref=$sha" >> "$GITHUB_OUTPUT"
+              echo "tag=dev-${sha:0:8}" >> "$GITHUB_OUTPUT"
+              echo "Building official main at $sha"
+              exit 0 ;;
+            latest) endpoint=latest ;;
+            tag)
+              requested="v${REQUESTED#v}"
+              [[ "$requested" =~ $pattern ]] || { echo "::error::Enter a release tag such as v1.3.18.7"; exit 1; }
+              endpoint="tags/$requested" ;;
+            *) exit 1 ;;
+          esac
+          tag=$(gh api "$api/releases/$endpoint" --jq 'select(.draft == false and .prerelease == false) | .tag_name')
+          [[ "$tag" =~ $pattern ]] || { echo "::error::Expected a stable GitHub release"; exit 1; }
+          if [[ "$MODE" == tag && "$requested" != "$tag" ]]; then exit 1; fi
+          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Building official $tag"
       - id: platforms
         shell: python
         env:
@@ -40,6 +83,8 @@ jobs:
     needs: select
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ needs.select.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -47,6 +92,8 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        repository: aseprite/aseprite
+        ref: ${{ needs.select.outputs.ref }}
         submodules: recursive
         persist-credentials: false
 
@@ -60,8 +107,24 @@ jobs:
         OS_LABEL: ${{ matrix.os }}
         RUN_TESTS: ${{ inputs.run_tests }}
       run: |
-        import json, os, re, yaml
+        import json, os, re, subprocess, yaml
         from pathlib import Path
+
+        tag = os.environ["RELEASE_TAG"]
+        def git(*args):
+            return subprocess.check_output(["git", *args], text=True).strip()
+        stable = not tag.startswith("dev-")
+        if stable:
+            if not re.fullmatch(r"v[0-9]+(?:\.[0-9]+)+", tag) or git("rev-parse", "HEAD") != git("rev-parse", "refs/tags/" + tag + "^{commit}"):
+                raise SystemExit("Checkout does not match the official release tag")
+
+            # 官方 Git 构建会追加 -dev。仅在已核对的正式标签上使用标签版本号。
+            ver = Path("src/ver/CMakeLists.txt")
+            cm = ver.read_text(encoding="utf-8")
+            marker = 'set(VERSION "1.x-dev")'
+            if cm.count(marker) != 1 or "if(UPDATE_VERSION_WITH_GIT)" not in cm:
+                raise SystemExit("Review upstream version generation")
+            ver.write_text(cm.replace(marker, f'set(VERSION "{tag[1:]}")'), encoding="utf-8")
 
         source = Path(".github/workflows/build.yml")
         job = yaml.safe_load(source.read_text(encoding="utf-8"))["jobs"]["build"]
@@ -76,11 +139,16 @@ jobs:
             steps = [s for s in steps if s.get("name") not in tests]
 
         # 组合操作没有 matrix 上下文，将当前构建参数替换为表达式字符串常量。
-        values = dict(os=os.environ["OS_LABEL"], build_type="RelWithDebInfo",
+        values = dict(os=os.environ["OS_LABEL"],
                       ui="gui", scripting="lua")
         for key, value in values.items():
             if value not in job["strategy"]["matrix"][key]:
                 raise SystemExit("Official matrix changed: " + key)
+        values["build_type"] = "RelWithDebInfo"
+        if stable:
+            values["build_type"] = "Release"
+            config, = [s for s in steps if "-DCMAKE_BUILD_TYPE=" in s.get("run", "")]
+            config["run"] = config["run"].replace("-DCMAKE_BUILD_TYPE=", "-DUPDATE_VERSION_WITH_GIT=OFF -DCMAKE_BUILD_TYPE:STRING=")
         action = {"name": "Aseprite", "description": "Official build steps",
                   "runs": {"using": "composite", "steps": steps}}
         raw = re.sub(r"\bmatrix\.(\w+)", lambda m: repr(values[m[1]]), json.dumps(action))
@@ -91,6 +159,13 @@ jobs:
 
     - name: Build with upstream steps
       uses: ./.personal-build
+
+    - name: Verify release configuration and version
+      if: inputs.version != 'dev'
+      shell: bash
+      run: |
+        grep -Fx "CMAKE_BUILD_TYPE:STRING=Release" build/CMakeCache.txt
+        grep -Fx "#define VERSION \"${RELEASE_TAG#v}\"" build/src/ver/generated_version.h
 
     - name: Prepare portable files
       shell: bash
@@ -127,6 +202,6 @@ jobs:
 
     - uses: actions/upload-artifact@v7
       with:
-        name: Aseprite-${{ matrix.os }}-gui-lua-RelWithDebInfo
+        name: Aseprite-${{ needs.select.outputs.tag }}-${{ matrix.os }}-${{ inputs.version == 'dev' && 'RelWithDebInfo' || 'Release' }}
         path: portable/
         if-no-files-found: error
