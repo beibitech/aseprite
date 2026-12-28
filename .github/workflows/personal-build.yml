@@ -107,6 +107,24 @@ jobs:
           echo '# Portable mode' > aseprite.ini
           tar -czf ../../portable/Aseprite.tar.gz aseprite data aseprite.ini
         fi
+    - name: Include OpenSSL runtime and verify portable Windows build
+      if: runner.os == 'Windows'
+      shell: bash
+      working-directory: portable
+      run: |
+        # Git Bash 自带 x64 OpenSSL。优先保留构建目录中已有的 DLL。
+        if [[ ! -f libcrypto-3-x64.dll ]]; then
+          cp /mingw64/bin/libcrypto-3-x64.dll .
+        fi
+        python - <<'PY'
+        import ctypes, os, subprocess
+        ctypes.windll.kernel32.SetErrorMode(0x8003)
+        root = os.environ["SystemRoot"]
+        env = dict(os.environ, PATH=os.path.join(root, "System32") + ";" + root)
+        subprocess.run([os.path.abspath("aseprite.exe"), "--version"],
+                       env=env, timeout=30, check=True)
+        PY
+
     - uses: actions/upload-artifact@v7
       with:
         name: Aseprite-${{ matrix.os }}-gui-lua-RelWithDebInfo
